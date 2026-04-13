@@ -4,9 +4,21 @@ namespace LegacyRenewalApp
 {
     public class SubscriptionRenewalService
     {
+        private const decimal MinimumDiscountedSubtotal = 300m;
+        private const decimal MinimumInvoiceAmount = 500m;
+        private const string MinimumSubtotalNote = "minimum discounted subtotal applied; ";
+        private const string MinimumInvoiceNote = "minimum invoice amount applied; ";
+
         private readonly ICustomerRepository _customerRepository;
         private readonly ISubscriptionPlanRepository _planRepository;
         private readonly IBillingGateway _billingGateway;
+
+        private readonly DiscountCalculator _discountCalculator;
+        private readonly PremiumSupportFeeCalculator _supportFeeCalculator;
+        private readonly PaymentFeeStrategyFactory _paymentFeeFactory;
+        private readonly ITaxRateProvider _taxRateProvider;
+        private readonly RenewalInvoiceFactory _invoiceFactory;
+        private readonly BillingService _billingService;
 
         public SubscriptionRenewalService()
             : this(new CustomerRepository(), new SubscriptionPlanRepository(), new LegacyBillingGatewayAdapter())
@@ -21,6 +33,13 @@ namespace LegacyRenewalApp
             _customerRepository = customerRepository;
             _planRepository = planRepository;
             _billingGateway = billingGateway;
+
+            _discountCalculator = new DiscountCalculator();
+            _supportFeeCalculator = new PremiumSupportFeeCalculator();
+            _paymentFeeFactory = new PaymentFeeStrategyFactory();
+            _taxRateProvider = new DefaultTaxRateProvider();
+            _invoiceFactory = new RenewalInvoiceFactory();
+            _billingService = new BillingService(_billingGateway);
         }
 
         public RenewalInvoice CreateRenewalInvoice(
@@ -34,74 +53,65 @@ namespace LegacyRenewalApp
             var request = RenewalRequestValidator.ValidateAndNormalize(
                 customerId, planCode, seatCount, paymentMethod, includePremiumSupport, useLoyaltyPoints);
 
-            string normalizedPlanCode = request.PlanCode;
-            string normalizedPaymentMethod = request.PaymentMethod;
-
             var customer = _customerRepository.GetById(request.CustomerId);
-            var plan = _planRepository.GetByCode(normalizedPlanCode);
+            var plan = _planRepository.GetByCode(request.PlanCode);
 
             if (!customer.IsActive)
             {
                 throw new InvalidOperationException("Inactive customers cannot renew subscriptions");
             }
 
-            decimal baseAmount = (plan.MonthlyPricePerSeat * request.SeatCount * 12m) + plan.SetupFee;
+            decimal baseAmount = CalculateBaseAmount(plan, request.SeatCount);
             
-            var discountCalculator = new DiscountCalculator();
-            var discountResult = discountCalculator.CalculateTotalDiscount(customer, plan, request, baseAmount);
-
-            decimal discountAmount = discountResult.Amount;
+            var discountResult = _discountCalculator.CalculateTotalDiscount(customer, plan, request, baseAmount);
             string notes = discountResult.Note;
 
-            decimal subtotalAfterDiscount = baseAmount - discountAmount;
-            if (subtotalAfterDiscount < 300m)
+            decimal subtotalAfterDiscount = baseAmount - discountResult.Amount;
+            if (subtotalAfterDiscount < MinimumDiscountedSubtotal)
             {
-                subtotalAfterDiscount = 300m;
-                notes += "minimum discounted subtotal applied; ";
+                subtotalAfterDiscount = MinimumDiscountedSubtotal;
+                notes += MinimumSubtotalNote;
             }
 
-            var supportCalculator = new PremiumSupportFeeCalculator();
-            var supportResult = supportCalculator.Calculate(request.IncludePremiumSupport, normalizedPlanCode);
-            decimal supportFee = supportResult.Amount;
+            var supportResult = _supportFeeCalculator.Calculate(request.IncludePremiumSupport, request.PlanCode);
             notes += supportResult.Note;
 
-            var paymentFactory = new PaymentFeeStrategyFactory();
-            var paymentStrategy = paymentFactory.GetStrategy(normalizedPaymentMethod);
-            var paymentResult = paymentStrategy.CalculateFee(subtotalAfterDiscount + supportFee);
-            decimal paymentFee = paymentResult.Amount;
+            var paymentStrategy = _paymentFeeFactory.GetStrategy(request.PaymentMethod);
+            var paymentResult = paymentStrategy.CalculateFee(subtotalAfterDiscount + supportResult.Amount);
             notes += paymentResult.Note;
 
-            var taxProvider = new DefaultTaxRateProvider();
-            decimal taxRate = taxProvider.GetTaxRate(customer.Country);
-
-            decimal taxBase = subtotalAfterDiscount + supportFee + paymentFee;
+            decimal taxRate = _taxRateProvider.GetTaxRate(customer.Country);
+            decimal taxBase = subtotalAfterDiscount + supportResult.Amount + paymentResult.Amount;
             decimal taxAmount = taxBase * taxRate;
+            
             decimal finalAmount = taxBase + taxAmount;
-
-            if (finalAmount < 500m)
+            if (finalAmount < MinimumInvoiceAmount)
             {
-                finalAmount = 500m;
-                notes += "minimum invoice amount applied; ";
+                finalAmount = MinimumInvoiceAmount;
+                notes += MinimumInvoiceNote;
             }
 
-            var invoiceFactory = new RenewalInvoiceFactory();
-            var invoice = invoiceFactory.Create(
+            var invoice = _invoiceFactory.Create(
                 customer,
                 request.SeatCount,
-                normalizedPlanCode,
-                normalizedPaymentMethod,
+                request.PlanCode,
+                request.PaymentMethod,
                 baseAmount,
-                discountAmount,
-                supportFee,
-                paymentFee,
+                discountResult.Amount,
+                supportResult.Amount,
+                paymentResult.Amount,
                 taxAmount,
                 finalAmount,
                 notes);
 
-            var billingService = new BillingService(_billingGateway);
-            billingService.ProcessInvoice(invoice, customer);
+            _billingService.ProcessInvoice(invoice, customer);
 
             return invoice;
+        }
+
+        private decimal CalculateBaseAmount(SubscriptionPlan plan, int seatCount)
+        {
+            return (plan.MonthlyPricePerSeat * seatCount * 12m) + plan.SetupFee;
         }
     }
 }
